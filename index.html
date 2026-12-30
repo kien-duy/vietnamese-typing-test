@@ -209,8 +209,13 @@
               <div id="autoPanel" class="card shadow p-3" style="display:none; position:absolute; right:4px; top:44px; width:240px; z-index:1050;">
                 <label class="form-label small fw-bold mb-1" for="autoWpm">Tự gõ – WPM mục tiêu</label>
                 <div class="input-group input-group-sm mb-2">
-                  <input type="number" class="form-control" id="autoWpm" value="100" min="10" max="300">
+                  <input type="number" class="form-control" id="autoWpm" value="65" min="10" max="300">
                   <span class="input-group-text">WPM</span>
+                </div>
+                <label class="form-label small fw-bold mb-1" for="autoErr">Số từ gõ sai (0–19)</label>
+                <div class="input-group input-group-sm mb-2">
+                  <input type="number" class="form-control" id="autoErr" value="3" min="0" max="19">
+                  <span class="input-group-text">từ</span>
                 </div>
                 <div class="d-flex gap-2">
                   <button class="btn btn-sm btn-success flex-fill" id="autoStart" type="button">Bắt đầu</button>
@@ -678,7 +683,7 @@ $('soundBtn').onclick = () => {
 };
 /* ===== Tự gõ (cheat) =====
    Gõ từng ký tự vào ô nhập như người thật. Tốc độ tự điều chỉnh sau mỗi từ
-   theo đúng công thức WPM của trang, để kết quả cuối ≈ WPM mục tiêu. */
+   theo đúng công thức WPM của trang, để kết quả cuối ≈ WPM mục tiêu, kể cả khi cố ý gõ sai vài từ. */
 let autoRun = 0; // mã lượt chạy; đổi số là lượt cũ tự dừng
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const autoPanel = $('autoPanel');
@@ -692,41 +697,84 @@ async function autoType(target, resume = false) {
   try { await autoTypeWords(run, target); }
   finally { if (run === autoRun) lockKeys(false); }
 }
+// Tạo một từ gõ sai, giữ nguyên phần đầu đã gõ (keep ký tự)
+const NEAR = { a:'s', b:'v', c:'x', d:'f', e:'r', g:'h', h:'g', i:'o', k:'l', l:'k', m:'n', n:'m', o:'i', p:'o', q:'w', r:'t', s:'a', t:'r', u:'y', v:'b', x:'c', y:'u' };
+function makeTypo(word, keep = 0) {
+  const c = [...nfc(word)], out = [];
+  for (let i = keep; i < c.length; i++) {
+    const b = base(c[i]);
+    const put = (n, ...x) => out.push([...c.slice(0, i), ...x, ...c.slice(i + n)].join(''));
+    put(1, NEAR[b] || 'e');                       // nhầm phím bên cạnh
+    if (b !== c[i].toLowerCase()) put(1, b);      // thiếu dấu
+    if (c.length > 2) put(1);                     // sót chữ
+    if (i + 1 < c.length) put(2, c[i + 1], c[i]); // đảo hai chữ
+  }
+  const bad = out.filter(x => x !== nfc(word));
+  return bad.length ? bad[Math.floor(Math.random() * bad.length)] : nfc(word) + 'e';
+}
+
+// Lên lịch trước: từ nào sai và mỗi từ phải xong lúc nào, để WPM cuối vẫn đạt mục tiêu dù từ sai không được tính
+function autoPlan(target, errors) {
+  const byTime = state.mode === 'time';
+  const now = started ? (performance.now() - startTime) / 1000 : 0;
+  const need = target * state.duration / 60;
+  const wrong = new Set();
+  const scan = () => { // chạy thử đến khi đủ điểm (chế độ thời gian) hoặc hết từ
+    let k = okKeys, n = okWords, i = idx, units = 0;
+    while (i < words.length) {
+      if (!wrong.has(i)) { k += nfc(words[i]).length; n++; }
+      i++;
+      units = k / 5 + Math.ceil(n / 5);
+      if (byTime && units >= need) break;
+    }
+    return { end: i, units };
+  };
+  // Chia đoạn còn lại thành các phần bằng nhau, mỗi phần sai một từ ngẫu nhiên (chừa từ đang gõ và từ cuối)
+  const from = idx + 1, room = Math.max(0, scan().end - 1 - from);
+  const m = Math.min(errors, room, Math.max(0, 19 - badWords)); // trang không lưu điểm khi sai từ 20 từ
+  for (let j = 0; j < m; j++) {
+    const lo = Math.floor(j * room / m), hi = Math.floor((j + 1) * room / m);
+    wrong.add(from + lo + Math.floor(Math.random() * (hi - lo)));
+  }
+  const { end, units } = scan();
+  const total = byTime
+    ? state.duration * Math.min(1, units / need) - 0.3
+    : Math.max(1, Math.floor(units * 60 / target)) - 0.3; // trang làm tròn thời gian theo giây
+  let keys = 0;
+  for (let i = idx; i < end; i++) keys += nfc(words[i]).length + 1;
+  const perKey = Math.max(0.01, (total - now) / keys);
+  const due = []; // giây phải gõ xong từng từ
+  for (let i = idx, t = now; i < words.length; i++) due[i] = t += (nfc(words[i]).length + 1) * perKey;
+  return { wrong, due };
+}
+
 async function autoTypeWords(run, target) {
+  const { wrong, due } = autoPlan(target, autoErrors());
+  const clock = () => started ? (performance.now() - startTime) / 1000 : 0;
   while (run === autoRun && !finished && idx < words.length) {
-    const w = words[idx];
+    const w = nfc(words[idx]), end = due[idx];
     // Giữ phần bạn đã gõ đúng của từ hiện tại, gõ sai thì xoá đi gõ lại
     let typed = nfc(input.value);
-    if (!nfc(w).startsWith(typed)) { input.value = ''; input.dispatchEvent(new Event('input')); typed = ''; }
-    // Thời điểm (giây) cần gõ xong từ này để WPM hiện tại đúng bằng mục tiêu
-    const k = okKeys + w.length, n = okWords + 1;
-    const units = k / 5 + Math.ceil(n / 5);
-    // Chế độ thời gian: nhắm cao hơn 1.5% để bù từ đang gõ dở lúc hết giờ
-    let due = units * 60 / (target * (state.mode === 'time' ? 1.015 : 1));
-    // Chế độ đếm từ, từ cuối: trang làm tròn thời gian theo giây → chọn số giây nguyên lớn nhất vẫn đạt mục tiêu
-    if (state.mode === 'count' && idx === words.length - 1) {
-      const s = Math.max(1, Math.floor(units * 60 / target));
-      due = s - 0.3;
-    }
-    const now = started ? (performance.now() - startTime) / 1000 : 0;
-    const rest = [...nfc(w)].slice([...typed].length);
-    const steps = rest.length + 1; // các ký tự còn lại + phím cách
-    const per = Math.max(10, ((due - now) * 1000) / steps);
+    if (!w.startsWith(typed)) { input.value = ''; input.dispatchEvent(new Event('input')); typed = ''; }
+    const keep = [...typed].length;
+    const rest = [...(wrong.has(idx) ? makeTypo(w, keep) : w)].slice(keep);
+    const per = Math.max(10, (end - clock()) * 1000 / (rest.length + 1)); // các ký tự còn lại + phím cách
     for (const ch of rest) {
+      if (started) await sleep(per * (0.75 + Math.random() * 0.5));
       if (run !== autoRun || finished) return;
       input.value += ch;
       input.dispatchEvent(new Event('input'));
-      await sleep(per * (0.75 + Math.random() * 0.5));
     }
+    const left = (end - clock()) * 1000;
+    if (left > 0) await sleep(left);
     if (run !== autoRun || finished) return;
     input.value += ' ';
     input.dispatchEvent(new Event('input'));
-    const left = due * 1000 - (performance.now() - startTime);
-    if (left > 0) await sleep(left);
   }
 }
 const autoStop = () => { autoRun++; lockKeys(false); };
-const autoTarget = () => Math.min(300, Math.max(10, +$('autoWpm').value || 100));
+const autoTarget = () => Math.min(300, Math.max(10, +$('autoWpm').value || 65));
+const autoErrors = () => Math.min(19, Math.max(0, Math.round(+$('autoErr').value) || 0));
 
 // Khóa bàn phím khi đang tự gõ. readOnly chặn cả bộ gõ tiếng Việt và dán, còn code vẫn ghi được vào ô nhập
 let keysLocked = false;
@@ -748,6 +796,7 @@ document.addEventListener('click', () => { autoPanel.style.display = 'none'; });
 $('autoStart').onclick = () => {
   const t = autoTarget();
   $('autoWpm').value = t;
+  $('autoErr').value = autoErrors();
   autoPanel.style.display = 'none';
   autoType(t);
 };
