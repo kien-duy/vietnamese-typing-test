@@ -216,7 +216,7 @@
                   <button class="btn btn-sm btn-success flex-fill" id="autoStart" type="button">Bắt đầu</button>
                   <button class="btn btn-sm btn-outline-secondary flex-fill" id="autoStop" type="button">Dừng</button>
                 </div>
-                <div class="form-text mt-2" style="font-size:11px">Ctrl + Shift + A: bắt đầu/dừng.<br>⌘ + Enter (hoặc Ctrl + Shift + Space): gõ nốt bài đang làm.</div>
+                <div class="form-text mt-2" style="font-size:11px">Space (khi chưa gõ gì): bắt đầu. Esc: dừng và làm lại.<br>Đang tự gõ thì bàn phím bị khóa.<br>⌘ + Enter (hoặc Ctrl + Shift + Space): gõ nốt bài đang làm.</div>
               </div>
             </div>
           </div>
@@ -500,6 +500,7 @@ let last = null;
 function finish() {
   if (finished) return;
   finished = true; clearInterval(tick);
+  autoStop(); // kết thúc lượt tự gõ và mở lại bàn phím ngay
   box.style.display = 'none';           // trang gốc ẩn phần chữ khi xong bài
   input.value = ''; input.disabled = true;
   if (state.mode === 'time') timerEl.textContent = '0:00';
@@ -687,6 +688,11 @@ async function autoType(target, resume = false) {
   const run = ++autoRun;
   if (finished || (started && !resume)) reset();
   input.focus();
+  lockKeys(true);
+  try { await autoTypeWords(run, target); }
+  finally { if (run === autoRun) lockKeys(false); }
+}
+async function autoTypeWords(run, target) {
   while (run === autoRun && !finished && idx < words.length) {
     const w = words[idx];
     // Giữ phần bạn đã gõ đúng của từ hiện tại, gõ sai thì xoá đi gõ lại
@@ -719,7 +725,19 @@ async function autoType(target, resume = false) {
     if (left > 0) await sleep(left);
   }
 }
-const autoStop = () => { autoRun++; };
+const autoStop = () => { autoRun++; lockKeys(false); };
+const autoTarget = () => Math.min(300, Math.max(10, +$('autoWpm').value || 100));
+
+// Khóa bàn phím khi đang tự gõ. readOnly chặn cả bộ gõ tiếng Việt và dán, còn code vẫn ghi được vào ô nhập
+let keysLocked = false;
+function lockKeys(on) { keysLocked = on; input.readOnly = on; }
+document.addEventListener('keydown', e => {
+  if (!keysLocked || finished) return;
+  if (e.key === 'Escape' || /^F\d+$/.test(e.key)) return;
+  e.stopImmediatePropagation();
+  // Để nguyên tổ hợp của trình duyệt (⌘ + R, Ctrl + T...)
+  if (!e.ctrlKey && !e.metaKey && !e.altKey) e.preventDefault();
+}, true);
 
 $('ledBtn').onclick = e => {
   e.stopPropagation();
@@ -728,17 +746,13 @@ $('ledBtn').onclick = e => {
 autoPanel.addEventListener('click', e => e.stopPropagation());
 document.addEventListener('click', () => { autoPanel.style.display = 'none'; });
 $('autoStart').onclick = () => {
-  const t = Math.min(300, Math.max(10, +$('autoWpm').value || 100));
+  const t = autoTarget();
   $('autoWpm').value = t;
   autoPanel.style.display = 'none';
   autoType(t);
 };
 $('autoStop').onclick = () => { autoStop(); autoPanel.style.display = 'none'; input.focus(); };
 document.addEventListener('keydown', e => {
-  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'a') {
-    e.preventDefault();
-    if (started && !finished) autoStop(); else autoType(+$('autoWpm').value || 100);
-  }
   // Tự gõ nốt từ chỗ hiện tại:
   //   Ctrl + Shift + Space  (có thể bị bộ gõ tiếng Việt / macOS chặn)
   //   ⌘ + Enter / Ctrl + Enter  (dùng được trên Mac kể cả khi bật bộ gõ tiếng Việt)
@@ -746,7 +760,17 @@ document.addEventListener('keydown', e => {
   const isEnter = e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === 'Enter';
   if ((e.ctrlKey && e.shiftKey && isSpace) || ((e.metaKey || e.ctrlKey) && isEnter)) {
     e.preventDefault(); // không để phím cách lọt vào ô nhập
-    if (!finished) autoType(Math.min(300, Math.max(10, +$('autoWpm').value || 100)), true);
+    if (!finished) autoType(autoTarget(), true);
+    return;
+  }
+  // Space khi chưa làm bài và ô nhập trống: bắt đầu tự gõ. Đang gõ tay thì Space vẫn là dấu cách
+  const free = document.activeElement === input || document.activeElement === document.body;
+  if (isSpace && free && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+    if (finished) e.preventDefault(); // hết bài: không làm gì, tránh cuộn trang
+    else if (!started && !input.value && !composing) {
+      e.preventDefault();
+      if (!e.repeat) autoType(autoTarget());
+    }
   }
 }, true);
 // Bấm làm lại / Esc thì dừng tự gõ
